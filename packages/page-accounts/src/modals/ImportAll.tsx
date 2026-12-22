@@ -1,10 +1,11 @@
 // Copyright 2017-2025 @polkadot/app-accounts authors & contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import type { KeyringPair, KeyringPair$Json, KeyringPair$Meta } from '@polkadot/keyring/types';
+import type { KeyringPair$Json, KeyringPair$Meta } from '@polkadot/keyring/types';
 import type { ActionStatus } from '@polkadot/react-components/Status/types';
 import type { KeyringPairs$Json } from '@polkadot/ui-keyring/types';
 import type { ModalProps } from '../types.js';
+import type { FileAccount } from './importFile.js';
 
 import React, { useCallback, useMemo, useState } from 'react';
 
@@ -14,7 +15,7 @@ import keyring from '@polkadot/ui-keyring';
 import { nextTick, u8aToString } from '@polkadot/util';
 
 import { useTranslation } from '../translate.js';
-import { parseImportFile, prepareBatchRestore, previewBatchRestore, storedAccounts } from './importFile.js';
+import { isInBrowserAccount, keptAccountName, parseImportFile, prepareBatchRestore, previewBatchRestore, previewListImport, storedAccounts } from './importFile.js';
 
 interface Props extends ModalProps {
   className?: string;
@@ -26,15 +27,9 @@ interface TPassword {
   account: string, isPassTouched: boolean, password: string
 }
 
-type FileAccount = (KeyringPair$Json | KeyringPair);
-
 type File = FileAccount[]
 
 const acceptedFormats = ['application/json', 'text/plain'];
-
-function isInBrowserAccount (pair: FileAccount): boolean {
-  return !pair.meta.isInjected && !pair.meta.isHardware && !pair.meta.isMultisig && !!(pair as KeyringPair$Json).encoded && !!(pair as KeyringPair$Json).encoding;
-}
 
 function ImportAll ({ className, onClose, onStatusChange }: Props): React.ReactElement | null {
   const { t } = useTranslation();
@@ -60,10 +55,16 @@ function ImportAll ({ className, onClose, onStatusChange }: Props): React.ReactE
     [apiGenesisHash, batch, file]
   );
 
-  // accounts already in this browser that the multi-account file would replace
+  // accounts already in this browser that the file would replace
   const replacedNames = useMemo(
-    () => batch ? previewBatchRestore(batch, storedAccounts(keyring)) : [],
-    [batch]
+    (): string[] => {
+      const stored = storedAccounts(keyring);
+
+      return batch
+        ? previewBatchRestore(batch, stored)
+        : previewListImport(file || [], stored);
+    },
+    [batch, file]
   );
 
   const _onChangeFile = useCallback(
@@ -115,7 +116,17 @@ function ImportAll ({ className, onClose, onStatusChange }: Props): React.ReactE
           skipped = prepared.skipped;
         }
 
+        const stored = storedAccounts(keyring);
+
         file?.forEach((pair) => {
+          const keptName = keptAccountName(pair, stored);
+
+          if (keptName) {
+            skipped.push(keptName);
+
+            return;
+          }
+
           if (isInBrowserAccount(pair)) {
             const keyringPair = keyring.createFromJson(pair as KeyringPair$Json);
             const password = allBrowserAccountPassword.find((e) => e.account === pair.address)?.password || '';
@@ -124,6 +135,8 @@ function ImportAll ({ className, onClose, onStatusChange }: Props): React.ReactE
           } else {
             keyring.addExternal(pair.address, pair.meta);
           }
+
+          imported++;
         });
 
         const names = skipped.join(', ');
@@ -215,12 +228,12 @@ function ImportAll ({ className, onClose, onStatusChange }: Props): React.ReactE
               onEnter={_onBatchEnter}
               value={batchPassword}
             />
-            {!!replacedNames.length && (
-              <MarkWarning content={t('These accounts are already in this browser and will be replaced by the copy in this file: {{names}}', { replace: { names: replacedNames.join(', ') } })} />
-            )}
           </Modal.Columns>
         )}
         <Modal.Columns>
+          {!!replacedNames.length && (
+            <MarkWarning content={t('These accounts are already in this browser and will be replaced by the copy in this file: {{names}}', { replace: { names: replacedNames.join(', ') } })} />
+          )}
           {error && (
             <MarkError content={error} />
           )}

@@ -3,8 +3,9 @@
 
 /// <reference types="@polkadot/dev-test/globals.d.ts" />
 
-import type { KeyringPair$Json } from '@polkadot/keyring/types';
+import type { KeyringPair$Json, KeyringPair$Meta } from '@polkadot/keyring/types';
 import type { KeyringPairs$Json } from '@polkadot/ui-keyring/types';
+import type { FileAccount } from './importFile.js';
 
 import { Keyring } from '@polkadot/keyring';
 import { MemoryStore } from '@polkadot/test-support/keyring';
@@ -13,7 +14,7 @@ import { accountKey } from '@polkadot/ui-keyring/defaults';
 import { stringToU8a } from '@polkadot/util';
 import { cryptoWaitReady, jsonEncrypt } from '@polkadot/util-crypto';
 
-import { parseImportFile, prepareBatchRestore, previewBatchRestore, storedAccounts } from './importFile.js';
+import { isInBrowserAccount, keptAccountName, parseImportFile, prepareBatchRestore, previewBatchRestore, previewListImport, storedAccounts } from './importFile.js';
 
 const ADDRESS_ONE = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
 const ADDRESS_TWO = '5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty';
@@ -364,5 +365,133 @@ describe('restoring a multi-account export', () => {
     expect(unlocks(keyed, 'export-pw')).toBe(false);
 
     forget(keyed, watch, multi);
+  });
+});
+
+describe('importing a list of accounts', () => {
+  const elsewhere = new Keyring({ type: 'sr25519' });
+
+  // an account as today's Export writes it: the pair itself, without its key
+  const exported = (address: string, meta: KeyringPair$Meta) =>
+    JSON.parse(asText(elsewhere.addFromAddress(address, meta))) as FileAccount;
+
+  // an account as a single-account backup of a watch-only account writes it: encoded, but holding no key
+  const encodedWatch = (address: string, meta: KeyringPair$Meta) =>
+    JSON.parse(asText(elsewhere.addFromAddress(address, meta).toJson())) as FileAccount;
+
+  beforeAll(async () => {
+    await cryptoWaitReady();
+
+    if (keyring.getAccounts().length === 0) {
+      keyring.loadAll({ isDevelopment: true, store });
+    }
+  });
+
+  it('tells items that hold a key from items that do not', () => {
+    const here = elsewhere.addFromUri('//ImportListKeyed', { name: 'keyed' });
+
+    expect(isInBrowserAccount(here.toJson('pw'))).toBe(true);
+    expect(isInBrowserAccount(here.toJson())).toBe(true); // saved without a password, so not encrypted
+    expect(isInBrowserAccount(exported(here.address, { isExternal: true, name: 'watch' }))).toBe(false);
+    expect(isInBrowserAccount(encodedWatch(here.address, { isExternal: true, name: 'watch' }))).toBe(false);
+    expect(isInBrowserAccount(encodedWatch(here.address, { name: 'watch, not marked as such' }))).toBe(false);
+    expect(isInBrowserAccount({ ...here.toJson('pw'), meta: { isHardware: true, name: 'ledger' } })).toBe(false);
+  });
+
+  it('keeps an account whose key is in this browser when the file has a copy without the key', () => {
+    const here = keyring.addUri('//ImportListHere', 'here-pw', { name: 'signs-here' }).pair.address;
+    const stored = storedAccounts(keyring);
+
+    for (const copy of [
+      exported(here, { isExternal: true, name: 'watch-copy' }),
+      exported(here, { name: 'watch-copy, not marked as such' }),
+      exported(here, { hardwareType: 'ledger', isExternal: true, isHardware: true, name: 'ledger-copy' }),
+      exported(here, { isExternal: true, isMultisig: true, name: 'multisig-copy', threshold: 2, who: [ADDRESS_ONE, ADDRESS_TWO] }),
+      encodedWatch(here, { isExternal: true, name: 'encoded-watch-copy' }),
+      encodedWatch(here, { name: 'encoded-watch-copy, not marked as such' })
+    ]) {
+      expect(keptAccountName(copy, stored)).toBe('signs-here');
+      expect(previewListImport([copy], stored)).toEqual([]);
+    }
+
+    forget(here);
+  });
+
+  it('recognises the account whatever address format the file uses', () => {
+    const here = keyring.addUri('//ImportListFormat', 'here-pw', { name: 'signs-here-too' }).pair.address;
+    const copy = JSON.parse(asText(new Keyring({ ss58Format: 55, type: 'sr25519' }).addFromAddress(here, { isExternal: true, name: 'watch-copy' }))) as FileAccount;
+
+    expect(copy.address).not.toBe(here);
+    expect(keptAccountName(copy, storedAccounts(keyring))).toBe('signs-here-too');
+
+    forget(here);
+  });
+
+  it('protects a stored key the page does not show, such as an account tied to another network', () => {
+    const hidden = elsewhere.addFromUri('//ImportListHidden', { genesisHash: POLKADOT_GENESIS, name: 'hidden-here' }).toJson('hidden-pw');
+
+    store.set(accountKey(hidden.address), hidden, () => undefined);
+    expect(keyring.getAccount(hidden.address)).toBeUndefined();
+    expect(keptAccountName(exported(hidden.address, { isExternal: true, name: 'watch-copy' }), storedAccounts(keyring))).toBe('hidden-here');
+
+    store.remove(accountKey(hidden.address), () => undefined);
+  });
+
+  it('protects a stored key that was saved without a password', () => {
+    const open = elsewhere.addFromUri('//ImportListOpen', { name: 'no-password' }).toJson();
+
+    expect(open.encoding.type).toEqual(['none']);
+    keyring.addPair(keyring.createFromJson(open), '');
+    expect(keptAccountName(exported(open.address, { isExternal: true, name: 'watch-copy' }), storedAccounts(keyring))).toBe('no-password');
+
+    forget(inThisKeyring(open.address));
+  });
+
+  it('sees a key imported earlier from the same file', () => {
+    const keyed = elsewhere.addFromUri('//ImportListTwice', { name: 'twice' }).toJson('pw');
+    const copy = exported(keyed.address, { isExternal: true, name: 'watch-copy' });
+    const stored = storedAccounts(keyring);
+
+    expect(keptAccountName(copy, stored)).toBeUndefined();
+    keyring.addPair(keyring.createFromJson(keyed), 'pw');
+    expect(keptAccountName(copy, stored)).toBe('twice');
+
+    forget(inThisKeyring(keyed.address));
+  });
+
+  it('imports copies without a key when no key is at stake', () => {
+    const stored = storedAccounts(keyring);
+    const watchHere = keyring.addExternal(keyring.encodeAddress(new Uint8Array(32).fill(11)), { name: 'watch-here' }).pair.address;
+    const notHere = elsewhere.encodeAddress(new Uint8Array(32).fill(12));
+
+    expect(keptAccountName(exported(watchHere, { isExternal: true, name: 'watch-copy' }), stored)).toBeUndefined();
+    expect(keptAccountName(exported(notHere, { isExternal: true, name: 'new-watch' }), stored)).toBeUndefined();
+    expect(keptAccountName(encodedWatch(notHere, { isExternal: true, name: 'new-watch' }), stored)).toBeUndefined();
+    expect(keptAccountName({ address: 'not-an-address', meta: { isExternal: true } } as unknown as FileAccount, stored)).toBeUndefined();
+
+    forget(watchHere);
+  });
+
+  it('never holds back a copy that has its key', () => {
+    const here = keyring.addUri('//ImportListReplaced', 'new-pw', { name: 'current' }, 'sr25519').pair.address;
+
+    expect(keptAccountName(elsewhere.addFromUri('//ImportListReplaced', { name: 'older' }).toJson('old-pw'), storedAccounts(keyring))).toBeUndefined();
+
+    forget(here);
+  });
+
+  it('previews which accounts already here the file would replace', () => {
+    const keyedHere = keyring.addUri('//ImportListPreviewOne', 'pw', { name: 'keyed-here' }).pair.address;
+    const alsoHere = keyring.addUri('//ImportListPreviewTwo', 'pw', { name: 'also-here' }, 'sr25519').pair.address;
+    const watchHere = keyring.addExternal(keyring.encodeAddress(new Uint8Array(32).fill(13)), { name: 'watch-here' }).pair.address;
+
+    expect(previewListImport([
+      exported(keyedHere, { isExternal: true, name: 'watch-copy' }), // kept: its key is here
+      elsewhere.addFromUri('//ImportListPreviewTwo', { name: 'keyed-copy' }).toJson('pw'), // replaced
+      exported(watchHere, { isExternal: true, name: 'watch-copy-2' }), // replaced
+      elsewhere.addFromUri('//ImportListPreviewNew', { name: 'new' }).toJson('pw') // not here
+    ], storedAccounts(keyring))).toEqual(['also-here', 'watch-here']);
+
+    forget(keyedHere, alsoHere, watchHere);
   });
 });

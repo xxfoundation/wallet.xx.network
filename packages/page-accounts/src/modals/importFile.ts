@@ -5,8 +5,8 @@ import type { KeyringPair, KeyringPair$Json, KeyringPair$Meta } from '@polkadot/
 import type { KeyringJson, KeyringPairs$Json, KeyringStore } from '@polkadot/ui-keyring/types';
 
 import { accountKey } from '@polkadot/ui-keyring/defaults';
-import { stringToU8a, u8aToString } from '@polkadot/util';
-import { jsonDecrypt, jsonEncrypt } from '@polkadot/util-crypto';
+import { hexToU8a, isHex, stringToU8a, u8aToString } from '@polkadot/util';
+import { base64Decode, jsonDecrypt, jsonEncrypt } from '@polkadot/util-crypto';
 
 export type FileAccount = KeyringPair$Json | KeyringPair;
 
@@ -45,6 +45,9 @@ interface UiKeyring {
 
 type JsonObject = Record<string, unknown>;
 
+// the longest encoded data without a secret: header (16 bytes), divider (5) and public key (up to 33)
+const MAX_KEYLESS_LENGTH = 16 + 5 + 33;
+
 const NOT_A_BACKUP = 'Invalid format: This is not an account backup file';
 
 function isObject (value: unknown): value is JsonObject {
@@ -81,9 +84,25 @@ function encodingTypes (encoding?: { type?: unknown }): unknown[] {
   return ([] as unknown[]).concat(encoding?.type ?? []);
 }
 
+// Encrypted data always holds a key. Data that is not encrypted (type "none") can be a key saved
+// without a password, or a watch-only account, which has only the public key in it.
+function holdsKey (encoded?: string, encoding?: { type?: unknown }): boolean {
+  if (!encoded || !encoding) {
+    return false;
+  } else if (!encodingTypes(encoding).includes('none')) {
+    return true;
+  }
+
+  try {
+    return (isHex(encoded) ? hexToU8a(encoded) : base64Decode(encoded)).length > MAX_KEYLESS_LENGTH;
+  } catch {
+    return false;
+  }
+}
+
 // a stored account that holds its key in this browser, rather than a watch-only, Ledger or multisig entry
 function hasKey (stored?: StoredAccount): boolean {
-  return !!stored?.encoded && !encodingTypes(stored.encoding).includes('none') && !stored.meta.isExternal && !stored.meta.isHardware && !stored.meta.isMultisig;
+  return !!stored && holdsKey(stored.encoded, stored.encoding) && !stored.meta.isExternal && !stored.meta.isHardware && !stored.meta.isMultisig;
 }
 
 // an account without a private key: watch-only (QR or proxied), Ledger or multisig
@@ -164,16 +183,43 @@ export function storedAccounts (keyring: UiKeyring): StoredAccounts {
   };
 }
 
+// An item that a list import adds with its key, and so asks a password for. Every other item is
+// added without a key, whatever its meta says.
+export function isInBrowserAccount (pair: FileAccount): boolean {
+  const { encoded, encoding, meta } = pair as KeyringPair$Json;
+
+  return !meta.isInjected && !meta.isHardware && !meta.isMultisig && holdsKey(encoded, encoding);
+}
+
+// Names the stored account to keep instead of importing this list item, because its key is in this
+// browser and the item has none. Ask right before each write: an earlier item can have added the key.
+export function keptAccountName (pair: FileAccount, stored: StoredAccounts): string | undefined {
+  const current = stored.byAddress(pair.address);
+
+  return !isInBrowserAccount(pair) && hasKey(current)
+    ? current?.meta.name || pair.address
+    : undefined;
+}
+
+function replacedName (address: string, isKept: boolean, current?: StoredAccount): string[] {
+  return current && !isKept
+    ? [current.meta.name || address]
+    : [];
+}
+
+// Names the accounts already in this browser that importing a list would replace.
+export function previewListImport (accounts: FileAccount[], stored: StoredAccounts): string[] {
+  return accounts.flatMap((pair) => replacedName(pair.address, !!keptAccountName(pair, stored), stored.byAddress(pair.address)));
+}
+
 // Names the accounts already in this browser that a multi-account export would replace, from
 // its readable account list, so the modal can say so before the password is known.
 export function previewBatchRestore (batch: KeyringPairs$Json, stored: StoredAccounts): string[] {
-  return batch.accounts.reduce<string[]>((names, { address, meta }) => {
+  return batch.accounts.flatMap(({ address, meta }) => {
     const current = stored.byAddress(address);
 
-    return current && !(isKeylessMeta(meta) && hasKey(current))
-      ? [...names, current.meta.name || address]
-      : names;
-  }, []);
+    return replacedName(address, isKeylessMeta(meta) && hasKey(current), current);
+  });
 }
 
 // Decrypts a multi-account export, which throws on a wrong password before anything is saved,
